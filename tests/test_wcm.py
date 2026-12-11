@@ -97,6 +97,23 @@ class ClientTests(unittest.TestCase):
         self.assertEqual([state.energy_wh(channel) for channel in range(4)], [11, 8, 41, 4])
         self.assertEqual(state.total_energy_wh, 64)
 
+    def test_accumulated_energy_with_nonzero_high_word_from_device(self):
+        fixture = json.loads((ROOT / "tests/fixtures/wcm_energy_high_word.json").read_text())
+        builder._pid = int(fixture["requestHex"][:4], 16) - 1
+        self.device.response_filter = lambda req, resp: bytes.fromhex(fixture["responseHex"])
+        state = self.client.read()
+        self.assertEqual([state.energy_wh(channel) for channel in range(4)], [4455, 4535, 112586, 22936])
+        self.assertEqual(state.total_energy_wh, 144512)
+
+    def test_each_energy_counter_increases_across_low_word_rollover(self):
+        self.device.registers[18:26] = [65535, 1, 65535, 2, 65535, 3, 65535, 4]
+        before = self.client.read()
+        self.device.registers[18:26] = [0, 2, 0, 3, 0, 4, 0, 5]
+        after = self.client.read()
+        self.assertEqual([before.energy_wh(channel) for channel in range(4)], [131071, 196607, 262143, 327679])
+        self.assertEqual([after.energy_wh(channel) for channel in range(4)], [131072, 196608, 262144, 327680])
+        self.assertEqual(after.total_energy_wh - before.total_energy_wh, 4)
+
     def test_current_register_from_captured_kettle_response(self):
         fixture = json.loads((ROOT / "tests/fixtures/wcm_current_6575.json").read_text())
         builder._pid = int(fixture["requestHex"][:4], 16) - 1
@@ -346,19 +363,23 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_energy_sensors_show_kwh_and_sum_current_outlet_counts(self):
         sensors = [wcm.WcmEnergySensor(self.coordinator, channel) for channel in range(4)]
         total = wcm.WcmEnergySensor(self.coordinator, None)
-        self.device.registers[18:26] = [11, 0, 8, 0, 41, 0, 4, 0]
+        self.device.registers[18:26] = [11, 0, 8, 0, 47050, 1, 4, 0]
         await self.coordinator.async_config_entry_first_refresh()
-        self.assertEqual([sensor.native_value for sensor in sensors], [0.011, 0.008, 0.041, 0.004])
-        self.assertEqual(total.native_value, 0.064)
+        self.assertEqual([sensor.native_value for sensor in sensors], [0.011, 0.008, 112.586, 0.004])
+        self.assertEqual(total.native_value, 112.609)
         self.assertEqual(total._attr_name, "전체 누적 사용량")
         self.assertEqual(total._attr_unique_id, "WCM-aa:bb:cc:dd:ee:ff-energy-total")
         self.assertTrue(all(sensor._attr_native_unit_of_measurement == "kWh" for sensor in sensors + [total]))
         self.assertTrue(all(sensor._attr_state_class == "total_increasing" for sensor in sensors))
         self.assertIsNone(total._attr_state_class)
+        self.assertEqual([sensor._attr_extra_state_attributes["energy_high_register"] for sensor in sensors], [19, 21, 23, 25])
+        self.assertEqual(
+            [sensor._attr_extra_state_attributes["register_mapping"] for sensor in sensors],
+            ["inferred", "inferred", "verified", "inferred"],
+        )
 
-        # A single outlet's reset changes the displayed sum, and unverified
-        # neighboring words must not inflate the energy counters.
-        self.device.registers[22:24] = [0, 1]
+        # A single outlet's reset clears both words and changes the displayed sum.
+        self.device.registers[22:24] = [0, 0]
         await self.coordinator.async_refresh()
         self.assertEqual(sensors[2].native_value, 0)
         self.assertEqual(total.native_value, 0.023)

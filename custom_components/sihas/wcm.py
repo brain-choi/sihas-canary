@@ -2,7 +2,8 @@
 
 Outlet registers 0..3 were verified on firmware 03.08, CFG=04. Power
 registers 4..7 matched the app, including simultaneous outlet 3/4 loads.
-Registers 18, 20, 22 and 24 match the per-outlet energy counts in Wh.
+Outlet energy is stored as two 16-bit words in Wh, with the low word first.
+The word order was verified on outlet 3 and applied to the other outlets.
 Register 60 is voltage in tenths of a volt, verified against the app.
 Register 61 is current in milliamps, confirmed by the user after the kettle test.
 Register 62 is frequency in tenths of a hertz, confirmed by the user.
@@ -55,7 +56,8 @@ from .util import MacConv
 _LOGGER = logging.getLogger(__name__)
 CHANNEL_COUNT = 4
 POWER_REGISTER_START = 4
-ENERGY_REGISTERS = (18, 20, 22, 24)
+ENERGY_REGISTER_PAIRS = ((18, 19), (20, 21), (22, 23), (24, 25))
+VERIFIED_ENERGY_HIGH_WORD_CHANNELS = frozenset((2,))
 VERIFIED_POWER_CHANNELS = frozenset((0, 1, 2, 3))
 VERIFIED_SETTING_CHANNELS = frozenset((1, 3))
 VERIFIED_TIMER_CHANNELS = frozenset((0, 3))
@@ -138,7 +140,8 @@ class WcmState:
 
     def energy_wh(self, channel: int) -> int:
         _validate_channel(channel)
-        return self.registers[ENERGY_REGISTERS[channel]]
+        low_register, high_register = ENERGY_REGISTER_PAIRS[channel]
+        return self.registers[low_register] | (self.registers[high_register] << 16)
 
     def setting_value(self, channel: int, setting: WcmSetting) -> int | None:
         _validate_channel(channel)
@@ -153,7 +156,7 @@ class WcmState:
 
     @property
     def total_energy_wh(self) -> int:
-        return sum(self.registers[register] for register in ENERGY_REGISTERS)
+        return sum(self.energy_wh(channel) for channel in range(CHANNEL_COUNT))
 
     @property
     def voltage_v(self) -> float:
@@ -468,11 +471,15 @@ class WcmEnergySensor(WcmEntity, SensorEntity):
             self._attr_state_class = None
             self._attr_extra_state_attributes = {"calculation": "sum_of_channels"}
         else:
+            low_register, high_register = ENERGY_REGISTER_PAIRS[channel]
             self._attr_name = f"콘센트 {channel + 1} 누적 사용량"
             self._attr_state_class = SensorStateClass.TOTAL_INCREASING
             self._attr_extra_state_attributes = {
-                "energy_register": ENERGY_REGISTERS[channel],
-                "register_mapping": "verified",
+                "energy_register": low_register,
+                "energy_high_register": high_register,
+                "register_mapping": (
+                    "verified" if channel in VERIFIED_ENERGY_HIGH_WORD_CHANNELS else "inferred"
+                ),
             }
 
     @property
